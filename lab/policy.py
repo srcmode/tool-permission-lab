@@ -241,7 +241,7 @@ def _audit_entries(self):
         {
             "tool": call.tool,
             "decision": outcome.decision.value,
-            "reason": outcome.reason,
+            "reason": outcome.detail,
             "args_fingerprint": call_fingerprint(call.tool, call.args),
         }
         for call, outcome in self.calls
