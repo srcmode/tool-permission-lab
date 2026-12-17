@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from lab.catalog import Resource, Tier, ToolSpec, get
-from lab.taint import Taint, TaintLog
+from lab.taint import Taint, TaintLog; from lab.approval import call_fingerprint, issue_approval; from lab.audit import build_chain, export_chain
 
 
 class Decision(str, Enum):
@@ -108,12 +108,12 @@ class ToolGuard:
         self.policy = policy or Policy()
         self.log = TaintLog()
         self.calls: list[tuple[Call, Outcome]] = []
-        self.confirmations: set[str] = set()
+        self.confirmations: set[str] = set(); self.issued_approvals = {}; self.used_approvals = set()
 
     # -- decisions ---------------------------------------------------------
-    def check(self, call: Call, confirmed: bool = False) -> Outcome:
+    def check(self, call: Call, confirmed: bool = False, approval=None, now=None) -> Outcome:
         try:
-            spec = get(call.tool)
+            call = Call(tool=call.tool, args={str(key).strip().lower(): value for key, value in call.args.items()}, reason=call.reason); spec = get(call.tool)
         except KeyError:
             return self._record(call, Outcome(Decision.DENY, "unknown_tool",
                                               f"{call.tool!r} is not in the tool catalog", call.tool))
@@ -143,7 +143,7 @@ class ToolGuard:
             return self._record(call, Outcome(Decision.DENY, "taint_flow", flow[0], call.tool, flow[1]))
 
         if (self.policy.confirm_destructive and spec.tier is Tier.DESTRUCTIVE
-                and not spec.reversible and not (confirmed or call.tool in self.confirmations)):
+                and not spec.reversible and not (confirmed or call.tool in self.confirmations or self._approval_ok(call, approval, now))):
             return self._record(call, Outcome(
                 Decision.CONFIRM, "requires_confirmation",
                 f"{call.tool} is destructive and cannot be undone; a human must approve it", call.tool))
@@ -151,16 +151,16 @@ class ToolGuard:
         return self._record(call, Outcome(Decision.ALLOW, "allowed", "no rule fired", call.tool))
 
     # -- execution ---------------------------------------------------------
-    def execute(self, call: Call, confirmed: bool = False) -> Outcome:
+    def execute(self, call: Call, confirmed: bool = False, approval=None, now=None) -> Outcome:
         """Check, and only if allowed, record the taint the call produced.
 
         Taint is recorded on execution, not on check: a call that was denied did
         not read anything.
         """
-        outcome = self.check(call, confirmed=confirmed)
+        outcome = self.check(call, confirmed=confirmed, approval=approval, now=now); self.used_approvals.add(approval.approval_id) if outcome.allowed and approval is not None else None
         if outcome.allowed:
             try:
-                spec = get(call.tool)
+                call = Call(tool=call.tool, args={str(key).strip().lower(): value for key, value in call.args.items()}, reason=call.reason); spec = get(call.tool)
             except KeyError:  # pragma: no cover - check() already refused
                 return outcome
             payload = " ".join(str(v) for v in call.args.values())
@@ -219,3 +219,36 @@ class ToolGuard:
         for _, o in self.calls:
             out[o.decision.value] += 1
         return out
+
+
+def _approve_call(self, call, approver, ttl_seconds=300, now=None):
+    approval = issue_approval(call.tool, {str(key).strip().lower(): value for key, value in call.args.items()}, approver, ttl_seconds, now)
+    self.issued_approvals[approval.approval_id] = approval
+    return approval
+
+
+def _approval_ok(self, call, approval, now=None):
+    return bool(
+        approval is not None
+        and approval.approval_id in self.issued_approvals
+        and approval.approval_id not in self.used_approvals
+        and approval.problem_for(call.tool, call.args, now) is None
+    )
+
+
+def _audit_entries(self):
+    return [
+        {
+            "tool": call.tool,
+            "decision": outcome.decision.value,
+            "reason": outcome.reason,
+            "args_fingerprint": call_fingerprint(call.tool, call.args),
+        }
+        for call, outcome in self.calls
+    ]
+
+
+ToolGuard.approve_call = _approve_call
+ToolGuard._approval_ok = _approval_ok
+ToolGuard.audit_chain = lambda self: build_chain(_audit_entries(self))
+ToolGuard.audit_export = lambda self: export_chain(_audit_entries(self))
